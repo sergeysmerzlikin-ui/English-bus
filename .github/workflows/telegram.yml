@@ -6,14 +6,17 @@ on:
       - status.json
       - math/status.json
       - .github/workflows/telegram.yml
+  schedule:
+    - cron: '2-59/5 * * * *'
   workflow_dispatch:
     inputs:
       mode:
-        description: "pair (find family group) or test (check delivery)"
+        description: "pair, test or poll commands in the family group"
         type: choice
         options:
           - pair
           - test
+          - poll
         default: test
 permissions:
   contents: read
@@ -21,6 +24,9 @@ jobs:
   telegram:
     runs-on: ubuntu-latest
     timeout-minutes: 3
+    concurrency:
+      group: schoolbus-${{ github.event_name == 'schedule' && 'commands' || github.run_id }}
+      cancel-in-progress: false
     env:
       TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -31,12 +37,15 @@ jobs:
       PAIR_ON_PUSH: ${{ contains(github.event.head_commit.message, '[telegram-pair]') }}
       TEST_ON_PUSH: ${{ contains(github.event.head_commit.message, '[telegram-test]') }}
       MATH_TEST_ON_PUSH: ${{ contains(github.event.head_commit.message, '[telegram-math-test]') }}
+      MENU_ON_PUSH: ${{ contains(github.event.head_commit.message, '[telegram-menu]') }}
     steps:
       - name: Send or pair privately
         shell: bash
         run: |
           python3 - <<'PY'
           import os, json, urllib.request, hashlib, hmac, re, sys
+          from datetime import date, datetime, timedelta
+          from zoneinfo import ZoneInfo
           token = os.environ.get("TOKEN", "").strip()
           chat_id = os.environ.get("CHAT_ID", "").strip()
           event = os.environ.get("EVENT")
@@ -107,7 +116,7 @@ jobs:
               fail("Add TELEGRAM_CHAT_ID repository secret; use pair to identify the group.")
           if not private_group(api("getChat", {"chat_id": chat_id})):
               fail("Destination is not a private group.")
-          if event == "workflow_dispatch" or os.environ.get("TEST_ON_PUSH") == "true":
+          if (event == "workflow_dispatch" and mode == "test") or os.environ.get("TEST_ON_PUSH") == "true":
               send(chat_id, "✅ Schoolbus подключён. Следующий аналитический отчёт по английскому появится здесь после проверки нового урока.")
               sys.exit(0)
           def english_report(current):
@@ -129,6 +138,129 @@ jobs:
                        "🧭 Следующее занятие: " + str(current.get("next", "")),
                        "https://sergeysmerzlikin-ui.github.io/English-bus/math/"]
               return "\n\n".join(parts)
+          COMMANDS = [
+              {"command":"english","description":"Последний отчёт по английскому"},
+              {"command":"math","description":"Последний отчёт по математике"},
+              {"command":"progress","description":"Общий прогресс по двум предметам"},
+              {"command":"weekly","description":"Итоги за последние 7 дней"},
+              {"command":"weaknesses","description":"Слабые места и рекомендации"},
+              {"command":"check","description":"Статус проверки новых ответов"}
+          ]
+          HELP = "Schoolbus — команды:\n" + "\n".join("/"+c["command"]+" — "+c["description"] for c in COMMANDS)
+          MONTHS = {"янв":1,"фев":2,"мар":3,"апр":4,"май":5,"мая":5,"июн":6,"июл":7,
+                    "авг":8,"сен":9,"окт":10,"ноя":11,"дек":12}
+          def today_moscow():
+              return datetime.now(ZoneInfo("Europe/Moscow")).date()
+          def lesson_date(label, today):
+              s = str(label).strip().lower()
+              p = re.search(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)", s)
+              if p:
+                  try: return date(*map(int,p.groups()))
+                  except ValueError: return None
+              p = re.search(r"(?<!\d)(\d{1,2})\.(\d{1,2})\.(\d{4})(?!\d)", s)
+              if p:
+                  try: return date(int(p[3]),int(p[2]),int(p[1]))
+                  except ValueError: return None
+              p = re.search(r"(\d{1,2})\s+([а-яё]+)",s)
+              if p and p[2][:3] in MONTHS:
+                  candidates=[]
+                  for y in (today.year-1,today.year,today.year+1):
+                      try: candidates.append(date(y,MONTHS[p[2][:3]],int(p[1])))
+                      except ValueError: pass
+                  return min(candidates,key=lambda x:abs((x-today).days)) if candidates else None
+              return None
+          def math_percent(label):
+              m=re.search(r"(\d+(?:[,.]\d+)?)\s*%", str(label))
+              return float(m[1].replace(",",".")) if m else None
+          def pct(num):
+              return ("%0.1f"%num).rstrip("0").rstrip(".").replace(".",",")+"%"
+          def series(english, math):
+              now=today_moscow()
+              en=[]
+              for row in english.get("lessons",[]):
+                  if isinstance(row,list) and len(row)>=2 and isinstance(row[1],(int,float)):
+                      en.append((str(row[0]),float(row[1]),lesson_date(row[0],now)))
+              ma=[]
+              entries=math.get("lessons",[])
+              for row in entries:
+                  value=math_percent(row)
+                  dt=lesson_date(row,now)
+                  if dt is None and len(entries)==1:
+                      dt=lesson_date(math.get("updated",""),now)
+                  if value is not None: ma.append((str(row).split(" — ")[0],value,dt))
+              return en,ma
+          def stats_line(name,rows):
+              if not rows:return name+": пока нет подходящих результатов."
+              vals=[x[1] for x in rows]
+              line=f"{name}: {len(vals)} занятий, средний результат {pct(sum(vals)/len(vals))}."
+              if len(vals)>1:
+                  delta=vals[-1]-vals[0]
+                  line+=f" Первое: {pct(vals[0])}, последнее: {pct(vals[-1])} ({delta:+.1f} п.п.).".replace(".",",").replace("п,п,","п.п.")
+              return line
+          def combined_report(english,math,weekly=False):
+              en,ma=series(english,math)
+              if weekly:
+                  now=today_moscow(); start=now-timedelta(days=6)
+                  en=[r for r in en if r[2] is not None and start<=r[2]<=now]
+                  ma=[r for r in ma if r[2] is not None and start<=r[2]<=now]
+                  title=f"📅 Schoolbus | Итоги за 7 дней ({start.strftime('%d.%m')}–{now.strftime('%d.%m')})"
+                  note="Среднее по урокам, не взвешенное по числу вопросов. Для английского даты соответствуют учебному плану; недатированные уроки не входят в неделю."
+              else:
+                  title="📈 Schoolbus | Общий прогресс"
+                  note="Сравнение отдельно по предметам: английский — правильные ответы с первой попытки, математика — самостоятельно без подсказок."
+              return "\n\n".join([title,stats_line("Английский",en),stats_line("Математика",ma),note,
+                  "Текущая оценка английского: "+str(english.get("status","")),
+                  "Последний вывод по английскому: "+str(english.get("summary","")),
+                  "Последний вывод по математике: "+str(math.get("summary","")),
+                  "Дальше: "+str(english.get("next",""))+"\nМатематика: "+str(math.get("next",""))])
+          def command_response(command, english, math):
+              if command=="english": return english_report(english)
+              if command=="math": return math_report(math)
+              if command=="progress": return combined_report(english, math)
+              if command=="weekly": return combined_report(english, math, True)
+              if command=="weaknesses":
+                  return "\n\n".join(["🧭 Schoolbus | Слабые места и рекомендации",
+                    "📚 Английский:\n"+"\n".join("• "+str(x) for x in english.get("work",[])),
+                    "План: "+str(english.get("next","")),
+                    "🧮 Математика: "+str(math.get("practice","")),
+                    "План: "+str(math.get("next",""))])
+              if command=="check":
+                  return "\n\n".join(["🔎 Schoolbus | Статус проверки",
+                    "Проверка новых ответов уже настроена каждый час. Команда не запускает внеплановую ИИ-проверку. Как только новый урок будет обработан, отчёт придёт сюда.",
+                    "Английский: "+str(english.get("updated",""))+"\n"+str(english.get("summary","")),
+                    "Математика: "+str(math.get("updated",""))+"\n"+str(math.get("summary",""))])
+              return HELP
+          def poll_commands(ref):
+              offset=None
+              cached=None
+              for _ in range(25):
+                  args={"limit":1,"timeout":0,"allowed_updates":["message"]}
+                  if offset is not None: args["offset"]=offset
+                  updates=api("getUpdates",args)
+                  if not updates: return
+                  update=updates[0]; msg=update.get("message",{}); group=msg.get("chat",{})
+                  if str(group.get("id",""))==chat_id and not msg.get("from",{}).get("is_bot"):
+                      raw=msg.get("text","").strip().split()
+                      command=raw[0].lower() if raw else ""
+                      if command.startswith("/"):
+                          name,sep,target=command[1:].partition("@")
+                          valid={c["command"] for c in COMMANDS}|{"help","start"}
+                          if name in valid and (not sep or target==EXPECTED_BOT):
+                              if name in {"help","start"}: response=HELP
+                              else:
+                                  if cached is None: cached=(status(ref),status(ref,"math/status.json"))
+                                  response=command_response(name,*cached)
+                              send(chat_id,response)
+                  offset=update["update_id"]+1
+              if offset is not None:
+                  api("getUpdates",{"offset":offset,"limit":1,"timeout":0,"allowed_updates":["message"]})
+          if os.environ.get("MENU_ON_PUSH")=="true":
+              api("setMyCommands",{"commands":COMMANDS,"scope":{"type":"chat","chat_id":chat_id}})
+              send(chat_id,"✅ Меню Schoolbus подключено.\n\n"+HELP+"\n\nКоманды обрабатываются при очередном опросе Telegram, обычно в течение нескольких минут.")
+              sys.exit(0)
+          if event=="schedule" or (event=="workflow_dispatch" and mode=="poll"):
+              poll_commands(os.environ.get("AFTER"))
+              sys.exit(0)
           def appended(previous, current):
               old_lessons, lessons = previous.get("lessons", []), current.get("lessons", [])
               return len(lessons) > len(old_lessons) and lessons[:len(old_lessons)] == old_lessons
