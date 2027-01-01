@@ -1,0 +1,124 @@
+name: English Bus Telegram
+on:
+  push:
+    branches: [main]
+    paths:
+      - status.json
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "pair (find family group) or test (check delivery)"
+        type: choice
+        options:
+          - pair
+          - test
+        default: test
+permissions:
+  contents: read
+jobs:
+  telegram:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      MODE: ${{ inputs.mode }}
+      EVENT: ${{ github.event_name }}
+      BEFORE: ${{ github.event.before }}
+      AFTER: ${{ github.sha }}
+    steps:
+      - name: Send or pair privately
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request, hashlib, hmac, re, sys
+          token = os.environ.get("TOKEN", "").strip()
+          chat_id = os.environ.get("CHAT_ID", "").strip()
+          event = os.environ.get("EVENT")
+          mode = os.environ.get("MODE")
+          EXPECTED_BOT = "schoolbusforkir_bot"
+          PAIR_DIGEST = "7403fd9c1ce28f70165c14b94100b35b8a5355597c8d0b419a509063bdfe6337"
+          BASE = "https://raw.githubusercontent.com/sergeysmerzlikin-ui/English-bus/"
+          def fail(message):
+              print(message)
+              sys.exit(1)
+          def api(method, payload=None):
+              try:
+                  request = urllib.request.Request(
+                      "https://api.telegram.org/bot" + token + "/" + method,
+                      data=json.dumps(payload or {}).encode(),
+                      headers={"Content-Type": "application/json"},
+                  )
+                  with urllib.request.urlopen(request, timeout=20) as response:
+                      data = json.load(response)
+                  if not data.get("ok"):
+                      fail("Telegram API rejected the request. Check configuration and bot membership.")
+                  return data["result"]
+              except Exception:
+                  fail("Telegram API request failed. Check bot credentials, chat membership, and connection.")
+          def private_group(chat):
+              return chat.get("type") in ("group", "supergroup") and not chat.get("username")
+          def send(dest, message):
+              api("sendMessage", {"chat_id": dest, "text": message[:3800],
+                  "link_preview_options": {"is_disabled": True}})
+              print("Telegram delivery confirmed.")
+          def status(ref):
+              if not re.fullmatch(r"[a-f0-9]{40}", ref or ""):
+                  fail("Invalid Git revision.")
+              try:
+                  with urllib.request.urlopen(BASE + ref + "/status.json", timeout=20) as response:
+                      return json.load(response)
+              except Exception:
+                  fail("Cannot read the report for the exact revision.")
+          if not token:
+              if event == "push":
+                  print("Telegram bot not yet configured; report remains on the parent page.")
+                  sys.exit(0)
+              fail("Add the TELEGRAM_BOT_TOKEN repository secret first.")
+          if api("getMe").get("username", "").lower() != EXPECTED_BOT:
+              fail("The token belongs to a different bot.")
+          if event == "workflow_dispatch" and mode == "pair":
+              updates = api("getUpdates", {"limit": 100, "timeout": 0, "allowed_updates": ["message"]})
+              groups = {}
+              for update in updates:
+                  msg = update.get("message", {})
+                  text = msg.get("text", "").strip().split()
+                  chat = msg.get("chat", {})
+                  if len(text) != 2 or text[0].lower() != "/connect@schoolbusforkir_bot":
+                      continue
+                  if not hmac.compare_digest(hashlib.sha256(text[1].encode()).hexdigest(), PAIR_DIGEST):
+                      continue
+                  if private_group(chat):
+                      groups[chat["id"]] = chat
+              if len(groups) != 1:
+                  fail("No unique private group matched. Send the pairing command in the family group, then rerun pair.")
+              dest = next(iter(groups))
+              send(dest, "✅ Schoolbus: группа найдена. Укажите этот ID в секрете TELEGRAM_CHAT_ID в GitHub: " + str(dest) + "\nКод подключения можно удалить из чата.")
+              sys.exit(0)
+          if not chat_id or not re.fullmatch(r"-[0-9]+", chat_id):
+              if event == "push":
+                  print("Telegram group not yet configured; report remains on the parent page.")
+                  sys.exit(0)
+              fail("Add TELEGRAM_CHAT_ID repository secret; use pair to identify the group.")
+          if not private_group(api("getChat", {"chat_id": chat_id})):
+              fail("Destination is not a private group.")
+          if event == "workflow_dispatch":
+              send(chat_id, "✅ Schoolbus подключён. Следующий аналитический отчёт по английскому появится здесь после проверки нового урока.")
+              sys.exit(0)
+          previous, current = status(os.environ.get("BEFORE")), status(os.environ.get("AFTER"))
+          old_lessons, lessons = previous.get("lessons", []), current.get("lessons", [])
+          if len(lessons) <= len(old_lessons) or lessons[:len(old_lessons)] != old_lessons:
+              print("No new lesson appended; notification skipped.")
+              sys.exit(0)
+          parts = ["📚 Schoolbus | Английский", str(current.get("summary", "")),
+                   "🎯 " + str(current.get("status", "")), "📊 Навыки:"]
+          for item in current.get("skills", []):
+              if isinstance(item, list) and len(item) >= 3:
+                  parts.append("• " + str(item[0]) + ": " + str(item[2]))
+          for heading, key in [("✅ Получается", "good"), ("⚠️ Над чем работаем", "work")]:
+              parts.append(heading)
+              parts.extend("• " + str(item) for item in current.get(key, []))
+          parts.extend(["🧭 Следующее занятие: " + str(current.get("next", "")),
+                        "https://sergeysmerzlikin-ui.github.io/English-bus/"])
+          send(chat_id, "\n\n".join(parts))
+          PY
