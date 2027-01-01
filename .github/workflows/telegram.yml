@@ -125,3 +125,4 @@ jobs:
                         "https://sergeysmerzlikin-ui.github.io/English-bus/"])
           send(chat_id, "\n\n".join(parts))
           PY
+# Final delivery check
