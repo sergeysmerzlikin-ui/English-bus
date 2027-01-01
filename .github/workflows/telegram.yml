@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - status.json
+      - math/status.json
       - .github/workflows/telegram.yml
   workflow_dispatch:
     inputs:
@@ -29,6 +30,7 @@ jobs:
       AFTER: ${{ github.sha }}
       PAIR_ON_PUSH: ${{ contains(github.event.head_commit.message, '[telegram-pair]') }}
       TEST_ON_PUSH: ${{ contains(github.event.head_commit.message, '[telegram-test]') }}
+      MATH_TEST_ON_PUSH: ${{ contains(github.event.head_commit.message, '[telegram-math-test]') }}
     steps:
       - name: Send or pair privately
         shell: bash
@@ -65,11 +67,11 @@ jobs:
               api("sendMessage", {"chat_id": dest, "text": message[:3800],
                   "link_preview_options": {"is_disabled": True}})
               print("Telegram delivery confirmed.")
-          def status(ref):
+          def status(ref, path='status.json'):
               if not re.fullmatch(r"[a-f0-9]{40}", ref or ""):
                   fail("Invalid Git revision.")
               try:
-                  with urllib.request.urlopen(BASE + ref + "/status.json", timeout=20) as response:
+                  with urllib.request.urlopen(BASE + ref + "/" + path, timeout=20) as response:
                       return json.load(response)
               except Exception:
                   fail("Cannot read the report for the exact revision.")
@@ -108,21 +110,42 @@ jobs:
           if event == "workflow_dispatch" or os.environ.get("TEST_ON_PUSH") == "true":
               send(chat_id, "✅ Schoolbus подключён. Следующий аналитический отчёт по английскому появится здесь после проверки нового урока.")
               sys.exit(0)
-          previous, current = status(os.environ.get("BEFORE")), status(os.environ.get("AFTER"))
-          old_lessons, lessons = previous.get("lessons", []), current.get("lessons", [])
-          if len(lessons) <= len(old_lessons) or lessons[:len(old_lessons)] != old_lessons:
-              print("No new lesson appended; notification skipped.")
+          def english_report(current):
+              parts = ["📚 Schoolbus | Английский", str(current.get("summary", "")),
+                       "🎯 " + str(current.get("status", "")), "📊 Навыки:"]
+              for item in current.get("skills", []):
+                  if isinstance(item, list) and len(item) >= 3:
+                      parts.append("• " + str(item[0]) + ": " + str(item[2]))
+              for heading, key in [("✅ Получается", "good"), ("⚠️ Над чем работаем", "work")]:
+                  parts.append(heading)
+                  parts.extend("• " + str(item) for item in current.get(key, []))
+              parts.extend(["🧭 Следующее занятие: " + str(current.get("next", "")),
+                            "https://sergeysmerzlikin-ui.github.io/English-bus/"])
+              return "\n\n".join(parts)
+          def math_report(current):
+              parts = ["🧮 Schoolbus | Математика", str(current.get("summary", "")),
+                       "✅ Сильные стороны: " + str(current.get("strengths", "")),
+                       "⚠️ Что требует закрепления: " + str(current.get("practice", "")),
+                       "🧭 Следующее занятие: " + str(current.get("next", "")),
+                       "https://sergeysmerzlikin-ui.github.io/English-bus/math/"]
+              return "\n\n".join(parts)
+          def appended(previous, current):
+              old_lessons, lessons = previous.get("lessons", []), current.get("lessons", [])
+              return len(lessons) > len(old_lessons) and lessons[:len(old_lessons)] == old_lessons
+          before, after = os.environ.get("BEFORE"), os.environ.get("AFTER")
+          if os.environ.get("MATH_TEST_ON_PUSH") == "true":
+              send(chat_id, math_report(status(after, "math/status.json")))
               sys.exit(0)
-          parts = ["📚 Schoolbus | Английский", str(current.get("summary", "")),
-                   "🎯 " + str(current.get("status", "")), "📊 Навыки:"]
-          for item in current.get("skills", []):
-              if isinstance(item, list) and len(item) >= 3:
-                  parts.append("• " + str(item[0]) + ": " + str(item[2]))
-          for heading, key in [("✅ Получается", "good"), ("⚠️ Над чем работаем", "work")]:
-              parts.append(heading)
-              parts.extend("• " + str(item) for item in current.get(key, []))
-          parts.extend(["🧭 Следующее занятие: " + str(current.get("next", "")),
-                        "https://sergeysmerzlikin-ui.github.io/English-bus/"])
-          send(chat_id, "\n\n".join(parts))
+          delivered = False
+          previous, current = status(before), status(after)
+          if appended(previous, current):
+              send(chat_id, english_report(current))
+              delivered = True
+          previous, current = status(before, "math/status.json"), status(after, "math/status.json")
+          if (current.get("processed", 0) > previous.get("processed", 0) and appended(previous, current)):
+              send(chat_id, math_report(current))
+              delivered = True
+          if not delivered:
+              print("No new lesson appended; notification skipped.")
           PY
 # Final delivery check
