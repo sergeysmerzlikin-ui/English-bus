@@ -25,7 +25,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     concurrency:
-      group: schoolbus-${{ github.event_name == 'schedule' && 'commands' || github.run_id }}
+      group: schoolbus-${{ (github.event_name == 'schedule' || contains(github.event.head_commit.message, '[telegram-poll]') || (github.event_name == 'workflow_dispatch' && inputs.mode == 'poll')) && 'commands' || github.run_id }}
       cancel-in-progress: false
     env:
       TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -37,6 +37,7 @@ jobs:
       PAIR_ON_PUSH: ${{ contains(github.event.head_commit.message, '[telegram-pair]') }}
       TEST_ON_PUSH: ${{ contains(github.event.head_commit.message, '[telegram-test]') }}
       MATH_TEST_ON_PUSH: ${{ contains(github.event.head_commit.message, '[telegram-math-test]') }}
+      POLL_ON_PUSH: ${{ contains(github.event.head_commit.message, '[telegram-poll]') }}
       MENU_ON_PUSH: ${{ contains(github.event.head_commit.message, '[telegram-menu]') }}
     steps:
       - name: Send or pair privately
@@ -234,11 +235,14 @@ jobs:
           def poll_commands(ref):
               offset=None
               cached=None
+              received=delivered=0
+              answered=set()
               for _ in range(25):
                   args={"limit":1,"timeout":0,"allowed_updates":["message"]}
                   if offset is not None: args["offset"]=offset
                   updates=api("getUpdates",args)
-                  if not updates: return
+                  if not updates: break
+                  received+=1
                   update=updates[0]; msg=update.get("message",{}); group=msg.get("chat",{})
                   if str(group.get("id",""))==chat_id and not msg.get("from",{}).get("is_bot"):
                       raw=msg.get("text","").strip().split()
@@ -246,20 +250,23 @@ jobs:
                       if command.startswith("/"):
                           name,sep,target=command[1:].partition("@")
                           valid={c["command"] for c in COMMANDS}|{"help","start"}
-                          if name in valid and (not sep or target==EXPECTED_BOT):
+                          if name in valid and (not sep or target==EXPECTED_BOT) and name not in answered:
                               if name in {"help","start"}: response=HELP
                               else:
                                   if cached is None: cached=(status(ref),status(ref,"math/status.json"))
                                   response=command_response(name,*cached)
                               send(chat_id,response)
+                              delivered+=1
+                              answered.add(name)
                   offset=update["update_id"]+1
               if offset is not None:
                   api("getUpdates",{"offset":offset,"limit":1,"timeout":0,"allowed_updates":["message"]})
+              print(f"Command polling complete: {received} updates received, {delivered} distinct replies delivered.")
           if os.environ.get("MENU_ON_PUSH")=="true":
               api("setMyCommands",{"commands":COMMANDS,"scope":{"type":"chat","chat_id":chat_id}})
               send(chat_id,"✅ Меню Schoolbus подключено.\n\n"+HELP+"\n\nКоманды обрабатываются при очередном опросе Telegram, обычно в течение нескольких минут.")
               sys.exit(0)
-          if event=="schedule" or (event=="workflow_dispatch" and mode=="poll"):
+          if event=="schedule" or (event=="workflow_dispatch" and mode=="poll") or os.environ.get("POLL_ON_PUSH")=="true":
               poll_commands(os.environ.get("AFTER"))
               sys.exit(0)
           def appended(previous, current):
