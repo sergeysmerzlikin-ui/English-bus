@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - status.json
+      - .github/workflows/telegram.yml
   workflow_dispatch:
     inputs:
       mode:
@@ -26,6 +27,8 @@ jobs:
       EVENT: ${{ github.event_name }}
       BEFORE: ${{ github.event.before }}
       AFTER: ${{ github.sha }}
+      PAIR_ON_PUSH: ${{ contains(github.event.head_commit.message, '[telegram-pair]') }}
+      TEST_ON_PUSH: ${{ contains(github.event.head_commit.message, '[telegram-test]') }}
     steps:
       - name: Send or pair privately
         shell: bash
@@ -77,7 +80,7 @@ jobs:
               fail("Add the TELEGRAM_BOT_TOKEN repository secret first.")
           if api("getMe").get("username", "").lower() != EXPECTED_BOT:
               fail("The token belongs to a different bot.")
-          if event == "workflow_dispatch" and mode == "pair":
+          if (event == "workflow_dispatch" and mode == "pair") or (event == "push" and not chat_id and os.environ.get("PAIR_ON_PUSH") == "true"):
               updates = api("getUpdates", {"limit": 100, "timeout": 0, "allowed_updates": ["message"]})
               groups = {}
               for update in updates:
@@ -102,7 +105,7 @@ jobs:
               fail("Add TELEGRAM_CHAT_ID repository secret; use pair to identify the group.")
           if not private_group(api("getChat", {"chat_id": chat_id})):
               fail("Destination is not a private group.")
-          if event == "workflow_dispatch":
+          if event == "workflow_dispatch" or os.environ.get("TEST_ON_PUSH") == "true":
               send(chat_id, "✅ Schoolbus подключён. Следующий аналитический отчёт по английскому появится здесь после проверки нового урока.")
               sys.exit(0)
           previous, current = status(os.environ.get("BEFORE")), status(os.environ.get("AFTER"))
