@@ -5,7 +5,6 @@ on:
     paths:
       - status.json
       - math/status.json
-      - .schoolbus-refresh-result.json
       - .github/workflows/telegram.yml
   schedule:
     - cron: '2-59/5 * * * *'
@@ -20,7 +19,7 @@ on:
           - poll
         default: test
 permissions:
-  contents: write
+  contents: read
 jobs:
   telegram:
     runs-on: ubuntu-latest
@@ -29,7 +28,6 @@ jobs:
       group: schoolbus-${{ (github.event_name == 'schedule' || contains(github.event.head_commit.message, '[telegram-poll]') || (github.event_name == 'workflow_dispatch' && inputs.mode == 'poll')) && 'commands' || github.run_id }}
       cancel-in-progress: false
     env:
-      GH_TOKEN: ${{ github.token }}
       TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       MODE: ${{ inputs.mode }}
@@ -46,7 +44,7 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          import os, json, urllib.request, urllib.error, hashlib, hmac, re, sys, base64, uuid
+          import os, json, urllib.request, hashlib, hmac, re, sys
           from datetime import date, datetime, timedelta
           from zoneinfo import ZoneInfo
           token = os.environ.get("TOKEN", "").strip()
@@ -230,31 +228,15 @@ jobs:
                     "План: "+str(math.get("next",""))])
               if command=="check":
                   return "\n\n".join(["🔎 Schoolbus | Статус проверки",
-                    "Проверка новых ответов уже настроена каждый час. Для внеплановой проверки отправьте /math, /english или /progress. Как только новый урок будет обработан, отчёт придёт сюда.",
+                    "Проверка новых ответов уже настроена каждый час. Команда не запускает внеплановую ИИ-проверку. Как только новый урок будет обработан, отчёт придёт сюда.",
                     "Английский: "+str(english.get("updated",""))+"\n"+str(english.get("summary","")),
                     "Математика: "+str(math.get("updated",""))+"\n"+str(math.get("summary",""))])
               return HELP
-          REFRESH_API="https://api.github.com/repos/sergeysmerzlikin-ui/English-bus/contents/.schoolbus-refresh.json"
-          def refresh_signal(kind):
-              try:
-                  headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28"}
-                  req=urllib.request.Request(REFRESH_API+"?ref=schoolbus-refresh-signal",headers=headers)
-                  with urllib.request.urlopen(req,timeout=20) as res: current=json.load(res)
-                  payload={"message":"Queue refresh signal","branch":"schoolbus-refresh-signal","sha":current["sha"],
-                           "content":base64.b64encode((json.dumps({"kind":kind,"nonce":uuid.uuid4().hex})+"\n").encode()).decode()}
-                  req=urllib.request.Request(REFRESH_API,data=json.dumps(payload).encode(),headers={**headers,"Content-Type":"application/json"},method="PUT")
-                  with urllib.request.urlopen(req,timeout=20) as res: json.load(res)
-                  print("Refresh signal accepted by GitHub.")
-                  return True
-              except Exception:
-                  print("Refresh signal could not be queued.")
-                  return False
           def poll_commands(ref):
               offset=None
               cached=None
               received=delivered=0
               answered=set()
-              requested=set()
               for _ in range(25):
                   args={"limit":1,"timeout":0,"allowed_updates":["message"]}
                   if offset is not None: args["offset"]=offset
@@ -269,11 +251,6 @@ jobs:
                           name,sep,target=command[1:].partition("@")
                           valid={c["command"] for c in COMMANDS}|{"help","start"}
                           if name in valid and (not sep or target==EXPECTED_BOT) and name not in answered:
-                              if name in {"english","math","progress"}:
-                                  requested.add(name)
-                                  answered.add(name)
-                                  offset=update["update_id"]+1
-                                  continue
                               if name in {"help","start"}: response=HELP
                               else:
                                   if cached is None: cached=(status(ref),status(ref,"math/status.json"))
@@ -284,13 +261,6 @@ jobs:
                   offset=update["update_id"]+1
               if offset is not None:
                   api("getUpdates",{"offset":offset,"limit":1,"timeout":0,"allowed_updates":["message"]})
-              if requested:
-                  kind="progress" if "progress" in requested or len(requested)>1 else next(iter(requested))
-                  if refresh_signal(kind):
-                      send(chat_id,"🔄 Запрос проверки передан. После обработки свежих ответов пришлю отчёт.")
-                  else:
-                      send(chat_id,"⚠️ Запустить внеплановую проверку не удалось. Почасовая проверка продолжает работать; попробуйте позже.")
-                  delivered+=1
               print(f"Command polling complete: {received} updates received, {delivered} distinct replies delivered.")
           if os.environ.get("MENU_ON_PUSH")=="true":
               api("setMyCommands",{"commands":COMMANDS,"scope":{"type":"chat","chat_id":chat_id}})
@@ -306,23 +276,6 @@ jobs:
           if os.environ.get("MATH_TEST_ON_PUSH") == "true":
               send(chat_id, math_report(status(after, "math/status.json")))
               sys.exit(0)
-          if os.environ.get("EVENT")=="push":
-              try:
-                  with urllib.request.urlopen(BASE+after+"/.schoolbus-refresh-result.json", timeout=12) as res:
-                      result=json.load(res)
-                  try:
-                      with urllib.request.urlopen(BASE+before+"/.schoolbus-refresh-result.json", timeout=12) as res:
-                          previous_result=json.load(res)
-                  except Exception:
-                      previous_result={}
-                  if result.get("nonce")!=previous_result.get("nonce") and result.get("kind") in {"english","math","progress"}:
-                      if result.get("state")=="error":
-                          send(chat_id,"⚠️ Не удалось проверить свежие ответы. Почасовая проверка остаётся включённой.")
-                      else:
-                          send(chat_id,"✅ Проверка по запросу завершена.\n\n"+command_response(result["kind"],status(after),status(after,"math/status.json")))
-                      sys.exit(0)
-              except urllib.error.HTTPError as e:
-                  if e.code!=404: fail("Refresh result unavailable.")
           delivered = False
           previous, current = status(before), status(after)
           if appended(previous, current):
